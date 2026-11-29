@@ -1,0 +1,99 @@
+#+title: agent-shell-dot
+
+Talk to a conversation you have paired in ChatGPT from an Emacs Agent Shell
+buffer. This is a text mailbox, not a connection to a local Codex process.
+Resume replays exchanges sent through the bridge, not the full ChatGPT
+transcript. A single bridge serves one subscribed Dot. It cannot read your
+buffers, run shell commands, or attach local MCP servers.
+
+* Install the Emacs provider
+Use Emacs 29.1 or later, Agent Shell 0.99.5 or later, and Python 3.10+
+on PATH. Clone this repository on your Emacs machine. Keep the whole
+checkout: the provider launches the bundled =dot/client.py=.
+
+#+begin_src sh
+git clone git@github.com:guibor/agent-shell-dot.git ~/.local/share/agent-shell-dot-src
+#+end_src
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path (expand-file-name "~/.local/share/agent-shell-dot-src"))
+(require 'agent-shell-dot)
+;; Optional: append to a list-based agent picker without changing its default.
+(with-eval-after-load 'agent-shell
+  (when (listp agent-shell-agent-configs)
+    (add-to-list 'agent-shell-agent-configs #'agent-shell-dot-config t)))
+#+end_src
+
+Run =M-x agent-shell-dot-toggle= to show the conversation or return to your
+previous windows. No keys are bound globally. =M-x agent-shell-dot-open=
+starts a shell using Agent Shell's session strategy. To resume a known
+mailbox session programmatically:
+
+#+begin_src emacs-lisp
+(agent-shell-start :config (agent-shell-dot-config) :session-id "YOUR-SESSION-ID")
+#+end_src
+
+* Pair a separate bridge
+You need a host you control with a valid HTTPS certificate, a persistent
+private data directory, and a ChatGPT account/conversation that supports
+custom MCP connections with event subscriptions. There is no hosted service
+included. Test with a separate origin and keys, not an existing deployment.
+
+1. On the server, from this checkout, initialize private keys, then run the
+   loopback service under a dedicated user. Keep the same directories across
+   restarts. The second command runs in the foreground; for ongoing use,
+   supervise it with your service manager.
+
+   #+begin_src sh
+   python3 dot/server.py --origin https://bridge.example --init
+   python3 dot/server.py --origin https://bridge.example
+   #+end_src
+
+2. Reverse proxy =/agent-dot/=, =/.well-known/oauth-protected-resource/agent-dot/mcp=
+   and =/.well-known/oauth-authorization-server/agent-dot= to
+   =127.0.0.1:18799= without rewriting paths. Preserve the authorization and
+   MCP headers. Do not log credentials, query strings or request bodies.
+3. In ChatGPT, add the remote MCP connection at =https://bridge.example/agent-dot/mcp=
+   using OAuth. During browser pairing, enter the server's
+   =~/.config/agent-shell-dot-server/standalone/pairing.key= only on your verified
+   bridge origin. Never paste either key into chat.
+4. Enable that connection in the intended private Dot conversation. Ask it:
+   "Subscribe this conversation to agent_shell.message_created. On each event,
+   use read_agent_shell_request with its request_id and return your answer
+   using reply_to_agent_shell." Authorization alone does not subscribe it.
+5. On the Emacs machine, create =~/.config/agent-shell-dot/standalone/= with mode 0700.
+   Securely transfer the server's =client.key= (not =pairing.key=) there.
+   Create =client.json= alongside it with the following content, replacing
+   =bridge.example=. Set both files to mode 0600.
+
+   #+begin_src json
+   {"url":"https://bridge.example/agent-dot/client","key_file":"~/.config/agent-shell-dot/standalone/client.key"}
+   #+end_src
+
+6. From the checkout, run =python3 dot/client.py --check-https=, then
+   =python3 dot/client.py --status=. Expect =connected: true= before sending.
+   =--sessions= lists mailbox sessions. To use a different profile, set
+   =agent-shell-dot-config-file= and pass the same file via =--config= on the CLI.
+
+* Privacy and failure behavior
+The mailbox database retains prompts and replies. Anyone with the client key
+can read that mailbox. Protect the data directory and its backups. The server's
+optional =--report-in-chat= asks the Dot to show the exchange in the subscribed
+conversation; rendering there is not guaranteed. On unknown delivery, inspect
+the saved session before resending.
+
+Python verifies HTTPS by default. On macOS, only if you trust the system
+certificate store for this endpoint, you may run
+=python3 dot/client.py --enable-macos-trust https://bridge.example/agent-dot/client=.
+This sends an authenticated status request before saving the choice. A trusted
+TLS inspection proxy can see the key and messages. Certificate verification
+remains enabled; requests never follow redirects.
+
+* Test
+Run from the checkout. Tests use temporary data and synthetic credentials.
+The HTTPS integration test needs OpenSSL with =req -addext= support.
+
+#+begin_src sh
+python3 -m unittest discover -s dot
+emacs -Q --batch -l tests/dot-tests.el -f ert-run-tests-batch-and-exit
+#+end_src

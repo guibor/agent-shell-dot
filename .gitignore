@@ -1,0 +1,7 @@
+__pycache__/
+*.elc
+*.key
+*.pem
+*.sqlite*
+client.json
+.env
