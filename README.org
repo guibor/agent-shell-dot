@@ -1,7 +1,8 @@
 #+title: agent-shell-dot
+#+author: MDF, OpenAI gpt-6.2-sol
 
 Talk to a conversation you have paired in ChatGPT from an Emacs Agent Shell
-buffer. This is a text mailbox, not a connection to a local Codex process.
+buffer. This is a private mailbox, not a connection to a local Codex process.
 Resume replays exchanges sent through the bridge, not the full ChatGPT
 transcript. A single bridge serves one subscribed Dot. It cannot read your
 buffers, run shell commands, or attach local MCP servers.
@@ -12,7 +13,7 @@ on PATH. Clone this repository on your Emacs machine. Keep the whole
 checkout: the provider launches the bundled =dot/client.py=.
 
 #+begin_src sh
-git clone git@github.com:guibor/agent-shell-dot.git ~/.local/share/agent-shell-dot-src
+git clone https://github.com/guibor/agent-shell-dot.git ~/.local/share/agent-shell-dot-src
 #+end_src
 
 #+begin_src emacs-lisp
@@ -37,7 +38,8 @@ mailbox session programmatically:
 You need a host you control with a valid HTTPS certificate, a persistent
 private data directory, and a ChatGPT account/conversation that supports
 custom MCP connections with event subscriptions. There is no hosted service
-included. Test with a separate origin and keys, not an existing deployment.
+included. No OpenAI API key is required. If you're setting this up for someone,
+see [[file:AGENTS.md][the setup handoff]]. Test with a separate origin and keys, not an existing deployment.
 
 1. On the server, from this checkout, initialize private keys, then run the
    loopback service under a dedicated user. Keep the same directories across
@@ -53,6 +55,18 @@ included. Test with a separate origin and keys, not an existing deployment.
    and =/.well-known/oauth-authorization-server/agent-dot= to
    =127.0.0.1:18799= without rewriting paths. Preserve the authorization and
    MCP headers. Do not log credentials, query strings or request bodies.
+   If you cap request sizes at the proxy, allow 4 MiB for MCP JSON requests.
+   With [[https://caddyserver.com/docs/caddyfile/directives/reverse_proxy][Caddy]] and DNS for your public hostname, the site block is:
+
+   #+begin_src caddyfile
+   bridge.example {
+       @dot path /agent-dot/* /.well-known/oauth-protected-resource/agent-dot/mcp /.well-known/oauth-authorization-server/agent-dot
+       reverse_proxy @dot 127.0.0.1:18799
+   }
+   #+end_src
+
+   Verify the public route with =curl --fail --silent --show-error https://bridge.example/agent-dot/health=.
+   Expect ={"ok": true}=. This is not an authentication or pairing check.
 3. In ChatGPT, add the remote MCP connection at =https://bridge.example/agent-dot/mcp=
    using OAuth. During browser pairing, enter the server's
    =~/.config/agent-shell-dot-server/standalone/pairing.key= only on your verified
@@ -60,20 +74,65 @@ included. Test with a separate origin and keys, not an existing deployment.
 4. Enable that connection in the intended private Dot conversation. Ask it:
    "Subscribe this conversation to agent_shell.message_created. On each event,
    use read_agent_shell_request with its request_id and return your answer
-   using reply_to_agent_shell." Authorization alone does not subscribe it.
+   using reply_to_agent_shell. For files I am already authorized to open,
+   include stable HTTPS links in the links field; don't publish anything to
+   create a link." Authorization alone does not subscribe a conversation.
 5. On the Emacs machine, create =~/.config/agent-shell-dot/standalone/= with mode 0700.
    Securely transfer the server's =client.key= (not =pairing.key=) there.
-   Create =client.json= alongside it with the following content, replacing
-   =bridge.example=. Set both files to mode 0600.
+   Run from the client checkout after transferring the key, replacing =bridge.example=.
 
-   #+begin_src json
-   {"url":"https://bridge.example/agent-dot/client","key_file":"~/.config/agent-shell-dot/standalone/client.key"}
+   #+begin_src sh
+   chmod 600 ~/.config/agent-shell-dot/standalone/client.key
+   python3 dot/client.py --configure https://bridge.example/agent-dot/client ~/.config/agent-shell-dot/standalone/client.key
+   python3 dot/client.py --check-https
+   python3 dot/client.py --status
    #+end_src
 
-6. From the checkout, run =python3 dot/client.py --check-https=, then
-   =python3 dot/client.py --status=. Expect =connected: true= before sending.
-   =--sessions= lists mailbox sessions. To use a different profile, set
-   =agent-shell-dot-config-file= and pass the same file via =--config= on the CLI.
+6. Expect ="connected": true= before sending. If health passes but status
+   fails with HTTP 401, check the transferred client key and profile URL. If
+   status works but reports =false=, check the Dot's subscription. Send one
+   synthetic message from =M-x agent-shell-dot-open= to verify both directions.
+   =--configure= is offline and won't overwrite a different profile. To use a
+   different profile path, set =agent-shell-dot-config-file= and pass the same
+   file via =--config= on the CLI.
+
+* Longer replies and files
+The Dot can return up to 512 KiB of Markdown, including any attachment links,
+subject to ChatGPT's own tool-output limits. The complete reply is saved
+before the client sends bounded ACP chunks, so this does not stream live
+generation. Recent history can be replayed with the same formatting and links.
+
+The Dot can supply up to eight HTTPS links for files or images you can already
+open. The bridge makes them clickable but never fetches or uploads those files.
+Don't use short-lived download URLs, bearer links, or private paths. An image
+that only exists inside the ChatGPT conversation will not appear in Emacs.
+[[https://agentclientprotocol.com/protocol/v1/content][ACP supports image data]], but that does not transfer a ChatGPT attachment
+automatically. The documented [[https://developers.openai.com/plugins/reference#define-file-inputs][plugin file-input path]] is a separate integration
+that would need to be verified with live Dot event replies.
+
+* Pin and export a reply
+Ask the Dot for a point-in-time to-do list, schedule summary, or note. Include
+source links and ask it to call out anything it cannot verify. Find that
+reply's request ID and save it under a name:
+
+#+begin_src sh
+python3 dot/client.py --sessions
+python3 dot/client.py --history SESSION_ID
+python3 dot/client.py --pin weekly-plan REQUEST_ID
+python3 dot/client.py --pins
+python3 dot/client.py --read-pin weekly-plan
+#+end_src
+
+Read a pin on any authorized client of the same bridge or save the output
+as Markdown. Re-pin to update it; =--unpin weekly-plan= removes the pin without
+deleting the original reply. Pins are private to clients holding the mailbox
+key and are not exposed to the Dot as tools.
+
+Pins are snapshots, not a live calendar or to-do database. No documented
+public API for this bridge exposes a personal Dot's native pinned data, saved
+notes, or scheduled tasks. The [[https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt][ChatGPT Scheduled view]] and the
+[[https://developers.openai.com/api/docs/guides/agents-api/sessions/automations][Agents API automations]] are different features. Use the source application's
+supported API directly when you need a live integration.
 
 * Privacy and failure behavior
 The mailbox database retains prompts and replies. Anyone with the client key

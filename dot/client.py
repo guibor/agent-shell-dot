@@ -80,16 +80,52 @@ class NoRedirect(HTTPRedirectHandler):
         raise Error('Bridge redirected the request; credentials were not forwarded')
 
 
-def read_profile(config):
-    config = Path(config).expanduser()
-    if config.stat().st_mode & 0o077:
-        raise Error('Client config must have mode 0600')
-    values = json.loads(config.read_text())
-    parts = urlsplit(values.get('url', ''))
-    if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
+def check_client_url(url):
+    if not isinstance(url, str) or not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url) or '\\' in url:
+        raise Error('Set url to https://YOUR-HOST/agent-dot/client')
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None
             or parts.query or parts.fragment or parts.path != '/agent-dot/client'):
         raise Error('Set url to https://YOUR-HOST/agent-dot/client')
+    # Accessing port validates it, even when it is not the default HTTPS port.
+    _ = parts.port
+
+
+def read_profile(config):
+    config = Path(config).expanduser()
+    if not config.is_file() or config.stat().st_mode & 0o077:
+        raise Error('Client config must be a regular file with mode 0600')
+    values = json.loads(config.read_text())
+    check_client_url(values.get('url', ''))
     return values
+
+
+def client_key(path):
+    if not path.is_file() or path.stat().st_mode & 0o077:
+        raise Error('Client key must be a regular file with mode 0600')
+    with path.open(encoding='ascii') as handle:
+        raw = handle.read(4097)
+    key = raw.strip()
+    if len(raw) > 4096 or len(key) < 32 or not key.isprintable():
+        raise Error('Invalid client key file')
+    return key
+
+
+def configure(config, url, key_path):
+    check_client_url(url)
+    key_path = Path(key_path).expanduser().absolute()
+    client_key(key_path)
+    config = Path(config).expanduser()
+    config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    values = {'url': url, 'key_file': str(key_path)}
+    try:
+        with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as handle:
+            json.dump(values, handle, indent=2)
+            handle.write('\n')
+    except FileExistsError:
+        if config.is_symlink() or read_profile(config) != values:
+            raise Error('Existing profile differs; choose a new --config path')
+    return {'config': str(config), 'configured': True, 'network_tested': False}
 
 
 def network_error(exc, *, read_only=False):
@@ -125,12 +161,7 @@ def check_https(config):
 class Remote:
     def __init__(self, config):
         values = read_profile(config)
-        key_file = Path(values['key_file']).expanduser()
-        if key_file.stat().st_mode & 0o077:
-            raise Error('Client key file must have mode 0600')
-        self.key = key_file.read_text().strip()
-        if len(self.key) < 32:
-            raise Error('Invalid client key file')
+        self.key = client_key(Path(values['key_file']).expanduser())
         self.url = values['url']
         self.mac_transport = use_mac_transport(values)
         self.opener = build_opener(NoRedirect())
@@ -153,7 +184,8 @@ class Remote:
                 message = 'Bridge request failed'
             raise Error(f'{message} (HTTP {exc.code})') from None
         except (URLError, TimeoutError, OSError) as exc:
-            raise network_error(exc, read_only=method in ('status', 'sessions/list', 'sessions/load')) from None
+            raise network_error(exc, read_only=method in (
+                'status', 'sessions/list', 'sessions/load', 'pins/list', 'pins/get')) from None
 
 
 def enable_macos_trust(config, approved_url):
@@ -202,8 +234,10 @@ class ACP:
                 self.output.flush()
 
     def update(self, session, text, role='agent'):
-        self.send({'method': 'session/update', 'params': {'sessionId': session,
-                   'update': {'sessionUpdate': role + '_message_chunk', 'content': {'type': 'text', 'text': text}}}})
+        for offset in range(0, len(text), 16 * 1024):
+            self.send({'method': 'session/update', 'params': {'sessionId': session,
+                       'update': {'sessionUpdate': role + '_message_chunk',
+                                  'content': {'type': 'text', 'text': text[offset:offset + 16 * 1024]}}}})
 
     def error(self, rid, message, code=-32602):
         if rid is not None:
@@ -224,7 +258,7 @@ class ACP:
                 self.initialized = True
                 result = {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True,
                           'promptCapabilities': {'image': False, 'audio': False, 'embeddedContext': False}},
-                          'authMethods': [], 'agentInfo': {'name': 'agent-shell-dot', 'version': '0.1.0'}}
+                          'authMethods': [], 'agentInfo': {'name': 'agent-shell-dot', 'version': '0.2.0'}}
             elif not self.initialized:
                 raise Error('Initialize ACP first')
             elif method == 'session/new':
@@ -361,9 +395,19 @@ def main():
     action.add_argument('--enable-macos-trust', metavar='EXACT_CLIENT_URL',
                         help='Try authenticated status with macOS system curl and save to this profile on success')
     action.add_argument('--sessions', action='store_true')
+    action.add_argument('--history', metavar='SESSION_ID', help='List recent exchanges and their request IDs')
+    action.add_argument('--configure', nargs=2, metavar=('CLIENT_URL', 'KEY_FILE'),
+                        help='Validate an existing key and create a profile without overwriting or connecting')
+    action.add_argument('--pins', action='store_true', help='List saved reply snapshots')
+    action.add_argument('--pin', nargs=2, metavar=('NAME', 'REQUEST_ID'), help='Save a completed reply under NAME')
+    action.add_argument('--read-pin', metavar='NAME', help='Print the pinned Markdown to stdout')
+    action.add_argument('--unpin', metavar='NAME', help='Remove the pin, not the original reply')
     action.add_argument('--unpair', action='store_true', help='Revoke all Dot grants and cancel pending requests')
     args = parser.parse_args()
     try:
+        if args.configure:
+            print(json.dumps(configure(args.config, *args.configure), indent=2))
+            return 0
         if args.enable_macos_trust:
             print(json.dumps(enable_macos_trust(args.config, args.enable_macos_trust), indent=2))
             return 0
@@ -371,8 +415,17 @@ def main():
             print(json.dumps(check_https(args.config), indent=2))
             return 0
         remote = Remote(args.config)
-        if args.status or args.sessions or args.unpair:
-            print(json.dumps(remote.call('unpair' if args.unpair else 'sessions/list' if args.sessions else 'status'), indent=2))
+        if args.read_pin is not None:
+            sys.stdout.write(remote.call('pins/get', name=args.read_pin)['markdown'])
+        elif args.pin:
+            print(json.dumps(remote.call('pins/set', name=args.pin[0], request_id=args.pin[1]), indent=2))
+        elif args.unpin is not None:
+            print(json.dumps(remote.call('pins/remove', name=args.unpin), indent=2))
+        elif args.history is not None:
+            print(json.dumps(remote.call('sessions/load', session_id=args.history), indent=2, ensure_ascii=False))
+        elif args.status or args.sessions or args.pins or args.unpair:
+            method = 'unpair' if args.unpair else 'sessions/list' if args.sessions else 'pins/list' if args.pins else 'status'
+            print(json.dumps(remote.call(method), indent=2))
         else:
             ACP(remote).run()
     except (Error, OSError, ValueError, KeyError) as exc:

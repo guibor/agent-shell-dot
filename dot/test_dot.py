@@ -21,8 +21,8 @@ from urllib.error import HTTPError
 import uuid
 
 from auth import EVENT, SCOPE, Failure, BoundedServer, public_address, webhook
-from bridge import Bridge
-from client import ACP, Error, Remote, NoRedirect, check_https, enable_macos_trust
+from bridge import Bridge, MAX_REPLY
+from client import ACP, Error, Remote, NoRedirect, check_https, configure, enable_macos_trust
 from server import handler_for, modern, pairs, registration_diagnostic
 
 CLIENT = 'test-client-' + 'x' * 48
@@ -225,6 +225,41 @@ class BridgeCase(Harness, unittest.TestCase):
         with self.assertRaises(Failure):
             self.submit('x' * (128 * 1024 + 1))
         self.submit('x' * 128 * 1024)
+
+    def test_attachment_links_and_reply_limits(self):
+        _, rid = self.submit()
+        def reply(markdown, links):
+            return self.bridge.rpc('tools/call', {'name': 'reply_to_agent_shell',
+                'arguments': {'request_id': rid, 'markdown': markdown, 'links': links}}, self.grant)
+        for link in ('file:///tmp/secret', 'https://user@example.test/image', 'https://example.test/>',
+                     'https://example.test:9/file', 'https://example.test/\n'):
+            with self.assertRaisesRegex(Failure, 'Invalid HTTPS'):
+                reply('Example', [link])
+        with self.assertRaises(Failure):
+            reply('x' * MAX_REPLY, ['https://example.test/image.png'])
+        links = ['https://example.test/image.png'] * 2
+        self.assertTrue(reply('Example', links)['structuredContent']['accepted'])
+        self.assertTrue(reply('Example', links)['structuredContent']['accepted'])
+        result = self.call('result', request_id=rid)['reply']
+        self.assertEqual(result.count('https://example.test/image.png'), 1)
+        self.assertEqual(self.events, [])
+
+    def test_pin_requires_client_and_completed_reply(self):
+        _, rid = self.submit()
+        args = {'name': 'todo', 'request_id': rid}
+        with self.assertRaises(Failure):
+            self.bridge.client('pins/set', args, 'wrong')
+        with self.assertRaisesRegex(Failure, 'Only a completed'):
+            self.call('pins/set', **args)
+        self.reply(rid, '# Todo\n\n- [ ] Example')
+        self.call('pins/set', **args)
+        with self.assertRaises(Failure):
+            self.bridge.rpc('tools/call', {'name': 'pins/get', 'arguments': {'name': 'todo'}}, self.grant)
+        self.assertEqual(self.call('pins/get', name='todo')['markdown'], '# Todo\n\n- [ ] Example')
+        self.assertEqual(self.call('pins/list')['pins'][0]['request_id'], rid)
+        self.call('pins/remove', name='todo')
+        self.assertEqual(self.call('pins/list')['pins'], [])
+        self.assertEqual(self.call('result', request_id=rid)['status'], 'answered')
 
     def test_callback_url_blocks_private_networks(self):
         for url in ('http://example.com', 'https://user:pass@example.com', 'https://example.com:8443'):
@@ -553,10 +588,24 @@ class HTTPCase(Harness, unittest.TestCase):
                 turns = self.call('sessions/load', session_id=sid)['turns']
                 time.sleep(.01)
             self.assertTrue(turns)
-            with self.bridge.lock:
-                self.reply(turns[0]['id'], 'Synthetic Dot reply')
-            self.assertEqual(read()['params']['update']['content']['text'], 'Synthetic Dot reply')
-            self.assertEqual(read()['result']['stopReason'], 'end_turn')
+            markdown = '# Synthetic Dot reply\n\n' + '\U0001f4a1' * 120_000
+            url = 'https://example.test/image.png'
+            request = Request(f'https://localhost:{server.server_port}/agent-dot/mcp',
+                json.dumps({'jsonrpc': '2.0', 'id': 42, 'method': 'tools/call',
+                            'params': {'name': 'reply_to_agent_shell',
+                                       'arguments': {'request_id': turns[0]['id'], 'markdown': markdown,
+                                                     'links': [url]}}}).encode(),
+                {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.tokens['access_token']})
+            self.assertGreater(len(request.data), 1024 * 1024)
+            with urlopen(request, context=ssl.create_default_context(cafile=str(cert)), timeout=5) as response:
+                self.assertTrue(json.load(response)['result']['structuredContent']['accepted'])
+            expected = markdown + f'\n\n**Attachments**\n\n- [Open attachment 1](<{url}>)'
+            chunks = []
+            while (message := read()).get('method') == 'session/update':
+                chunks.append(message['params']['update']['content']['text'])
+            self.assertGreater(len(chunks), 1)
+            self.assertEqual(''.join(chunks), expected)
+            self.assertEqual(message['result']['stopReason'], 'end_turn')
             proc.stdin.close()
             self.assertEqual(proc.wait(5), 0)
             batch = [
@@ -570,9 +619,15 @@ class HTTPCase(Harness, unittest.TestCase):
                                      capture_output=True, text=True)
             messages = [json.loads(line) for line in resumed.stdout.splitlines()]
             self.assertEqual([m['params']['update']['content']['text'] for m in messages
-                              if m.get('method') == 'session/update'],
-                             ['Synthetic HTTPS smoke', 'Synthetic Dot reply'])
+                              if m.get('method') == 'session/update'], ['Synthetic HTTPS smoke', *chunks])
             self.assertEqual(messages[-1]['result'], {})
+            def cli(*args):
+                return subprocess.run([*proc.args, *args], env={**env, 'SSL_CERT_FILE': str(cert)},
+                                      check=True, capture_output=True, text=True, timeout=5).stdout
+            cli('--pin', 'example', turns[0]['id'])
+            self.assertEqual(cli('--read-pin', 'example'), expected)
+            cli('--unpin', 'example')
+            self.assertEqual(json.loads(cli('--pins')), {'pins': []})
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -610,6 +665,27 @@ class HTTPCase(Harness, unittest.TestCase):
 
 
 class ClientConfigCase(unittest.TestCase):
+    def test_configure_preserves_existing_profile_and_validates_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key, profile = root / 'key', root / 'profiles' / 'client.json'
+            url = 'https://bridge.example/agent-dot/client'
+            key.write_text(CLIENT)
+            key.chmod(0o644)
+            with self.assertRaisesRegex(Error, 'Client key'):
+                configure(profile, url, key)
+            self.assertFalse(profile.exists())
+            key.chmod(0o600)
+            self.assertFalse(configure(profile, url, key)['network_tested'])
+            self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(configure(profile, url, key)['configured'])
+            saved = profile.read_bytes()
+            with self.assertRaisesRegex(Error, 'Existing profile differs'):
+                configure(profile, 'https://different.example/agent-dot/client', key)
+            self.assertEqual(profile.read_bytes(), saved)
+            with self.assertRaisesRegex(Error, 'Set url'):
+                configure(root / 'unsafe', 'https://bridge.example/agent-dot/client\n', key)
+
     def test_mac_transport_requires_mac_and_exact_profile_before_status(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'profile'

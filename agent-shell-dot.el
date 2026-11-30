@@ -1,6 +1,6 @@
 ;;; agent-shell-dot.el --- Separately paired ChatGPT Dot -*- lexical-binding: t; -*-
 
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1") (agent-shell "0.99.5"))
 ;; Keywords: tools, communication
 

@@ -181,7 +181,9 @@ def handler_for(bridge):
                 if len(self.headers.get_all('Content-Length') or []) != 1:
                     raise Failure('One Content-Length header is required')
                 size = int(self.headers['Content-Length'])
-                if not 0 < size <= 1024 * 1024:
+                # MCP replies can contain 512 KiB of Markdown, with JSON escaping.
+                limit = 4 * 1024 * 1024 if parts.path == PREFIX + '/mcp' else 1024 * 1024
+                if not 0 < size <= limit:
                     raise Failure('Request too large or empty', 413)
                 self.connection.settimeout(15)
                 raw = self.rfile.read(size)
@@ -226,7 +228,7 @@ def handler_for(bridge):
                 is_modern = modern(data, self.headers)
                 result = bridge.rpc(data['method'], data.get('params', {}), grant)
                 if is_modern:
-                    result.update(resultType='complete', _meta={'io.modelcontextprotocol/serverInfo': {'name': 'agent-shell-dot', 'version': '0.1.0'}})
+                    result.update(resultType='complete', _meta={'io.modelcontextprotocol/serverInfo': {'name': 'agent-shell-dot', 'version': '0.2.0'}})
                     if any(k in result for k in ('tools', 'events', 'supportedVersions')):
                         result.update(ttlMs=0, cacheScope='private')
                 self.send(200, {'jsonrpc': '2.0', 'id': rpc_id, 'result': result})
@@ -256,6 +258,9 @@ def main():
                 with path.open('x') as handle:
                     handle.write(secrets.token_urlsafe(48) + '\n')
         print('Independent keys created. Values are not printed. No server started.')
+        print(f'Key directory: {args.config_dir}')
+        print(f'MCP URL: {args.origin.rstrip("/")}{PREFIX}/mcp')
+        print(f'Client URL: {args.origin.rstrip("/")}{PREFIX}/client')
         return
     bridge = Bridge(args.data_dir, args.origin, secret_file(args.config_dir / 'client.key'),
                     secret_file(args.config_dir / 'pairing.key'), report_in_chat=args.report_in_chat)
